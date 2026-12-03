@@ -1,0 +1,91 @@
+name: Lean verify (feasibility test for #163)
+
+on:
+  push:
+    branches:
+      - test/lean-verify-ci
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lean-verify:
+    name: lean-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository (SHA-pinned)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Report runner resources
+        run: |
+          {
+            echo "## Runner"
+            echo "- cpus: $(nproc)"
+            echo "- model: $(lscpu | grep -E 'Model name' | head -1 | sed 's/Model name: *//')"
+            echo "- memory: $(awk '/MemTotal/ {printf "%.1f GB", $2/1024/1024}' /proc/meminfo)"
+            echo "- disk: $(df -h / | tail -1)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Static guard (runs before .lake exists)
+        continue-on-error: true
+        run: python3 .github/scripts/main_guard.py
+
+      - name: Cheap checks (catalog, links, unit tests)
+        continue-on-error: true
+        run: |
+          python3 scripts/check_tool_catalog.py
+          python3 scripts/check_links.py
+          python3 -m unittest discover -s tests
+
+      - name: Install elan (pinned release, sha256-checked)
+        run: |
+          curl -sSfL https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz -o /tmp/elan.tar.gz
+          echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  /tmp/elan.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/elan-extract
+          tar -xzf /tmp/elan.tar.gz -C /tmp/elan-extract
+          /tmp/elan-extract/elan-init -y --default-toolchain none --no-modify-path
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Install toolchain
+        run: |
+          lean --version
+          lake --version
+
+      - name: Fetch Mathlib cache
+        run: lake exe cache get
+
+      - name: Show disk usage after setup
+        run: |
+          {
+            echo "## After setup"
+            echo "- disk: $(df -h / | tail -1)"
+            echo '```'
+            du -sh .lake .lake/packages/* "$HOME/.elan" 2>/dev/null
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify (compile every module and audit axioms)
+        run: |
+          set -o pipefail
+          start=$(date +%s)
+          if [ -x /usr/bin/time ]; then RUNNER="/usr/bin/time -v"; else RUNNER=""; fi
+          $RUNNER python3 verify.py --project . 2>&1 | tee verify.log
+          end=$(date +%s)
+          {
+            echo "## verify.py"
+            echo "- wall time: $((end - start)) s"
+            echo "- modules built: $(grep -c '^\[build\]' verify.log)"
+            echo "- build errors: $(grep -c '^FAILED building' verify.log)"
+            echo '```'
+            grep -E "Maximum resident|Elapsed \(wall" verify.log || true
+            tail -n 3 verify.log
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
